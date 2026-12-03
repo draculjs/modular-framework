@@ -3,6 +3,7 @@ const File = require('../../src/models/FileModel');
 const UserStorage = require('../../src/models/UserStorageModel');
 const mongoHandler = require('../utils/mongo-handler');
 const {
+    ObjectId,
     TEST_USER_ID,
     USER_STORAGE_BY_LAST_ACCESS,
     USER_STORAGE_BY_CREATED_AT,
@@ -160,6 +161,35 @@ describe("FileService.getNextExpirationTimestamp - Integration Tests", () => {
     });
 
     describe("Multiple files", () => {
+        test('checks the next expiration across all batches of a policy', async () => {
+            const owners = Array.from({ length: 101 }, () => new ObjectId());
+            await UserStorage.insertMany(owners.map(user => ({
+                ...USER_STORAGE_BY_LAST_ACCESS,
+                user,
+                fileExpirationTime: 30
+            })));
+
+            const earliestAccess = daysAgo(28);
+            await File.create([
+                createTestFile({
+                    filename: 'first-batch.json',
+                    createdBy: { user: owners[0], username: 'first' },
+                    lastAccess: new Date(),
+                    expirationDate: null
+                }),
+                createTestFile({
+                    filename: 'second-batch.json',
+                    createdBy: { user: owners[100], username: 'last' },
+                    lastAccess: earliestAccess,
+                    expirationDate: null
+                })
+            ]);
+
+            expect(await FileService.getNextExpirationTimestamp()).toBe(
+                earliestAccess.getTime() + 30 * 24 * 60 * 60 * 1000
+            );
+        });
+
         test('should return nearest expiration among multiple files', async () => {
             await File.create([
                 createTestFile({ expirationDate: daysFromNow(15), filename: 'mid.json' }),
@@ -189,6 +219,43 @@ describe("FileService.getNextExpirationTimestamp - Integration Tests", () => {
             const result = await FileService.getNextExpirationTimestamp();
 
             expect(result).toBeNull();
+        });
+
+        test('ignores a retention beyond the date range without blocking other policies', async () => {
+            const hugeOwner = new ObjectId();
+            const regularOwner = new ObjectId();
+            await UserStorage.insertMany([
+                { ...USER_STORAGE_BY_LAST_ACCESS, user: hugeOwner, fileExpirationTime: 999999999 },
+                { ...USER_STORAGE_BY_LAST_ACCESS, user: regularOwner, fileExpirationTime: 30 }
+            ]);
+
+            const regularAccess = daysAgo(28);
+            const [, expiredFile] = await File.create([
+                createTestFile({
+                    filename: 'huge-retention.json',
+                    createdBy: { user: hugeOwner, username: 'huge' },
+                    lastAccess: daysAgo(40),
+                    expirationDate: null
+                }),
+                createTestFile({
+                    filename: 'regular-expired.json',
+                    createdBy: { user: regularOwner, username: 'regular' },
+                    lastAccess: daysAgo(40),
+                    expirationDate: null
+                }),
+                createTestFile({
+                    filename: 'regular-next.json',
+                    createdBy: { user: regularOwner, username: 'regular' },
+                    lastAccess: regularAccess,
+                    expirationDate: null
+                })
+            ]);
+
+            const expired = await FileService._findExpiredFilesByPolicy(new Date());
+            expect(expired.lastAccess.map(f => f._id.toString())).toEqual([expiredFile._id.toString()]);
+            expect(await FileService.getNextExpirationTimestamp()).toBe(
+                regularAccess.getTime() + 30 * 24 * 60 * 60 * 1000
+            );
         });
 
         test('should handle files without UserStorage', async () => {
