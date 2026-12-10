@@ -14,6 +14,10 @@ const {
     hoursFromNow
 } = require('../data/test-data');
 
+beforeAll(() => {
+    FileCleanupJob.startFileCleanupJob({ enabled: false });
+});
+
 describe("FileCleanupJob - Integration Tests", () => {
     let originalEnv;
 
@@ -37,15 +41,35 @@ describe("FileCleanupJob - Integration Tests", () => {
     });
 
     describe("startFileCleanupJob", () => {
-        test('should initialize scheduler with correct exports', () => {
+        test('should initialize scheduler with correct exports', async () => {
             expect(FileCleanupJob).toBeDefined();
             expect(typeof FileCleanupJob.startFileCleanupJob).toBe('function');
             expect(typeof FileCleanupJob.stopFileCleanupJob).toBe('function');
             expect(typeof (FileCleanupJob.default?.execute || FileCleanupJob.execute)).toBe('function');
 
+            const cleanup = jest.spyOn(FileService, 'executeCleanup').mockResolvedValue({
+                deletedCount: 0, errorCount: 0
+            });
+            let finishScheduling;
+            const scheduled = new Promise(resolve => { finishScheduling = resolve; });
+            const nextExpiration = jest.spyOn(FileService, 'getNextExpirationTimestamp')
+                .mockImplementationOnce(() => {
+                    finishScheduling();
+                    return Promise.resolve(null);
+                });
+
             FileCleanupJob.stopFileCleanupJob();
-            expect(() => FileCleanupJob.startFileCleanupJob({ enabled: true })).not.toThrow();
-            expect(() => FileCleanupJob.stopFileCleanupJob()).not.toThrow();
+            try {
+                expect(() => FileCleanupJob.startFileCleanupJob({ enabled: true })).not.toThrow();
+                await scheduled;
+                expect(cleanup).toHaveBeenCalledTimes(1);
+                expect(nextExpiration).toHaveBeenCalledTimes(1);
+                expect(() => FileCleanupJob.stopFileCleanupJob()).not.toThrow();
+            } finally {
+                FileCleanupJob.startFileCleanupJob({ enabled: false });
+                nextExpiration.mockRestore();
+                cleanup.mockRestore();
+            }
         });
 
         test('should execute cleanup when scheduler is enabled', async () => {
@@ -736,7 +760,6 @@ describe("FileCleanupJob - Distributed Lock Integration", () => {
             expect(afterCount).toBe(1);
 
             FileCleanupJob.stopFileCleanupJob();
-            FileCleanupJob.startFileCleanupJob({ enabled: true });
         });
     });
 });

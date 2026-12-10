@@ -32,6 +32,9 @@ const CLEANUP_CONCURRENCY = parseInt(process.env.MEDIA_CLEANUP_CONCURRENCY) || 2
  */
 const NEAR_EXPIRATION_THRESHOLD_MS = parseInt(process.env.MEDIA_NEAR_EXPIRATION_THRESHOLD_MS) || 12 * 60 * 60 * 1000
 
+const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000
+const EXPIRATION_OWNER_BATCH_SIZE = 100
+
 class FileService extends EventEmitter {
     constructor() {
         super()
@@ -325,30 +328,11 @@ class FileService extends EventEmitter {
             }
 
             // 2. Delete by UserStorage policy
-            winston.info("FileService.executeCleanup: running policy aggregation...")
+            const { lastAccess: byLastAccess, createdAt: byCreatedAt } = await this._findExpiredFilesByPolicy(now)
+            const expiredByPolicy = byLastAccess.length + byCreatedAt.length
 
-            const policyFiles = await File.aggregate([
-                { $match: { expirationDate: { $eq: null } } },
-                { $lookup: { from: 'userstorages', localField: 'createdBy.user', foreignField: 'user', as: 'storage' } },
-                { $match: { storage: { $ne: [] } } },
-                { $unwind: '$storage' },
-                { $addFields: {
-                    expireAt: {
-                        $add: [
-                            { $cond: ['$storage.deleteByLastAccess', '$lastAccess', '$createdAt'] },
-                            { $multiply: ['$storage.fileExpirationTime', 24 * 60 * 60 * 1000] }
-                        ]
-                    },
-                    policyType: { $cond: ['$storage.deleteByLastAccess', 'lastAccess', 'createdAt'] }
-                }},
-                { $match: { expireAt: { $lte: now } } }
-            ])
-
-            if (policyFiles.length > 0) {
-                winston.info(`FileService.executeCleanup: found ${policyFiles.length} files expired by policy`)
-
-                const byLastAccess = policyFiles.filter(f => f.policyType === 'lastAccess')
-                const byCreatedAt = policyFiles.filter(f => f.policyType === 'createdAt')
+            if (expiredByPolicy > 0) {
+                winston.info(`FileService.executeCleanup: found ${expiredByPolicy} files expired by policy`)
 
                 if (byLastAccess.length > 0) {
                     winston.info(`FileService.executeCleanup: ${byLastAccess.length} files by lastAccess policy`)
@@ -453,27 +437,8 @@ class FileService extends EventEmitter {
                 expirationDate: { $gt: now }
             }).sort({ expirationDate: 1 }).select('expirationDate').lean()
 
-            // Next policy-based expiration
-            const nextPolicy = await File.aggregate([
-                { $match: { expirationDate: { $eq: null } } },
-                { $lookup: { from: 'userstorages', localField: 'createdBy.user', foreignField: 'user', as: 'storage' } },
-                { $match: { storage: { $ne: [] } } },
-                { $unwind: '$storage' },
-                { $project: {
-                    expireAt: {
-                        $add: [
-                            { $cond: ['$storage.deleteByLastAccess', '$lastAccess', '$createdAt'] },
-                            { $multiply: ['$storage.fileExpirationTime', 24 * 60 * 60 * 1000] }
-                        ]
-                    }
-                }},
-                { $match: { expireAt: { $gt: now } } },
-                { $sort: { expireAt: 1 } },
-                { $limit: 1 }
-            ])
-
-            const explicitTs = nextExplicit?.expirationDate ? new Date(nextExplicit.expirationDate).getTime() : Infinity
-            const policyTs = nextPolicy[0]?.expireAt ? new Date(nextPolicy[0].expireAt).getTime() : Infinity
+            const explicitTs = nextExplicit?.expirationDate?.getTime() ?? Infinity
+            const policyTs = await this._findNextPolicyExpiration(now)
 
             const soonest = Math.min(explicitTs, policyTs)
             return soonest === Infinity ? null : soonest
@@ -481,6 +446,64 @@ class FileService extends EventEmitter {
             winston.error(`FileService.getNextExpirationTimestamp error: ${error}`)
             return null
         }
+    }
+
+    async _findExpiredFilesByPolicy(now) {
+        const expired = { lastAccess: [], createdAt: [] }
+        const batches = await this._loadExpirationBatches(now)
+        for (const { dateField, cutoff, owners } of batches) {
+            const files = await File.find({
+                expirationDate: null,
+                'createdBy.user': { $in: owners },
+                [dateField]: { $lte: cutoff }
+            }).lean()
+            expired[dateField].push(files)
+        }
+
+        return {
+            lastAccess: expired.lastAccess.flat(),
+            createdAt: expired.createdAt.flat()
+        }
+    }
+
+    async _findNextPolicyExpiration(now) {
+        let soonest = Infinity
+        const batches = await this._loadExpirationBatches(now)
+        for (const { dateField, retentionMs, cutoff, owners } of batches) {
+            const next = await File.findOne({
+                expirationDate: null,
+                'createdBy.user': { $in: owners },
+                [dateField]: { $gt: cutoff }
+            }).sort({ [dateField]: 1 }).select(dateField).lean()
+
+            if (next) soonest = Math.min(soonest, next[dateField].getTime() + retentionMs)
+        }
+
+        return soonest
+    }
+
+    async _loadExpirationBatches(now) {
+        const storages = await userStorage.find({ fileExpirationTime: { $ne: null } })
+            .select('user fileExpirationTime deleteByLastAccess').lean()
+        const batches = []
+        const currentBatchByPolicy = new Map()
+
+        for (const { user, fileExpirationTime, deleteByLastAccess } of storages) {
+            const retentionMs = fileExpirationTime * MILLISECONDS_PER_DAY
+            if (isNaN(new Date(now.getTime() + Math.abs(retentionMs)))) continue
+            const dateField = deleteByLastAccess ? 'lastAccess' : 'createdAt'
+            const policyKey = `${dateField}:${retentionMs}`
+            let batch = currentBatchByPolicy.get(policyKey)
+
+            if (!batch || batch.owners.length === EXPIRATION_OWNER_BATCH_SIZE) {
+                batch = { dateField, retentionMs, cutoff: new Date(now.getTime() - retentionMs), owners: [] }
+                currentBatchByPolicy.set(policyKey, batch)
+                batches.push(batch)
+            }
+            batch.owners.push(user)
+        }
+
+        return batches
     }
 
     // Compatibility methods

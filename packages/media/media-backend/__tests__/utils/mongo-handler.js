@@ -1,5 +1,7 @@
+const { randomBytes } = require('crypto');
 const mongoose = require('mongoose');
 
+const databaseName = `jest_media_${randomBytes(6).toString('hex')}`;
 let isConnected = false;
 
 module.exports.connect = async () => {
@@ -9,6 +11,7 @@ module.exports.connect = async () => {
 
     const mongoUri = process.env.MONGO_URL || 'mongodb://127.0.0.1:27017/jest_media';
     const mongooseOpts = {
+        dbName: databaseName,
         useNewUrlParser: true,
         useUnifiedTopology: true
     };
